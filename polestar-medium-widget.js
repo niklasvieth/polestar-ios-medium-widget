@@ -76,13 +76,12 @@ Script.complete();
 // Create polestar widget
 async function createPolestarWidget(batteryData, odometerData, vehicle) {
   const batteryPercent = parseInt(batteryData.batteryChargeLevelPercentage);
-  const isCharging = batteryData.chargingStatus === "CHARGING_STATUS_CHARGING";
+  const isCharging = batteryData.chargingStatusV2 === "CHARGING_STATUS_V2_CHARGING";
   const remainingChargingTime = batteryData.estimatedChargingTimeToFullMinutes;
   const rangeKm = batteryData.estimatedDistanceToEmptyKm;
   const rangeMiles = Math.round(
     batteryData.estimatedDistanceToEmptyKm * 0.621371
   );
-  const isChargingDone = batteryData.chargingStatus === "CHARGING_STATUS_DONE";
   const isConnected = false;
 
   const carImages = await getCarImages(accessToken, vehicle.modelYear, vehicle.pno34, vehicle.structureWeek);
@@ -149,8 +148,7 @@ async function createPolestarWidget(batteryData, odometerData, vehicle) {
   const { batteryIcon, batteryIconColor } = getBatteryIcon(
     batteryPercent,
     isConnected,
-    isCharging,
-    isChargingDone
+    isCharging
   );
   const batterySymbolElement = batteryPercentStack.addImage(batteryIcon.image);
   batterySymbolElement.imageSize = new Size(25, 25);
@@ -216,8 +214,8 @@ async function createPolestarWidget(batteryData, odometerData, vehicle) {
  * Polestar API helpers
  **********************/
 async function getAccessToken() {
-  const { pathToken, cookie } = await getLoginFlowTokens();
-  const tokenRequestCode = await performLogin(pathToken, cookie);
+  const { pathToken, cookie, code } = await getLoginFlowTokens();
+  const tokenRequestCode = code || await performLogin(pathToken, cookie);
   const apiCreds = await getApiToken(tokenRequestCode);
   return apiCreds.access_token;
 }
@@ -279,32 +277,89 @@ async function performLogin(pathToken, cookie) {
 }
 
 async function getLoginFlowTokens() {
+  const loginState = UUID.string();
   const params = getUrlEncodedParams({
     response_type: "code",
     client_id: CLIENT_ID,
     redirect_uri: POLESTAR_REDIRECT_URI,
     scope: "openid profile email customer:attributes",
-    state: "ea5aa2860f894a9287a4819dd5ada85c",
+    state: loginState,
     code_challenge: CODE_CHALLENGE,
     code_challenge_method: "S256",
   });
-  const req = new Request(
-    `https://polestarid.eu.polestar.com/as/authorization.oauth2?${params}`
-  );
-  req.headers = { Cookie: "" };
-  const body = await req.loadString();
-  const regex = /\/as\/([a-zA-Z0-9]+)\/resume/;
-  const match = body.match(regex);
-  const pathToken = match ? match[1] : null;
-  if (!pathToken) {
-    throw new Error("No path token found");
+  const id = "https://polestarid.eu.polestar.com";
+  const auth = "https://auth.polestar.com";
+  const jars = { [id]: new Map(), [auth]: new Map() };
+  let url = id + "/as/authorization.oauth2?" + params;
+  let submitted = false;
+  let post = false;
+
+  for (let step = 0; step < 15; step++) {
+    const origin = [id, auth].find(host => url.startsWith(host + "/"));
+    if (!origin || /[\\\s]/.test(url)) {
+      throw new Error("Unexpected Polestar login destination");
+    }
+    const jar = jars[origin];
+    const cookie = Array.from(jar, ([k, v]) => k + "=" + v).join("; ");
+    const req = new Request(url);
+    req.onRedirect = () => null;
+    req.headers = { Cookie: cookie };
+    if (post) {
+      req.method = "POST";
+      req.headers = { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" };
+      req.body = getUrlEncodedParams({
+        username: POLESTAR_EMAIL, password: POLESTAR_PASSWORD, credentialId: ""
+      });
+      post = false;
+      submitted = true;
+    }
+    const body = await req.loadString();
+    const { headers, statusCode, cookies } = req.response;
+    const header = name => headers[Object.keys(headers).find(k => k.toLowerCase() === name)];
+    for (const c of cookies || []) jar.set(c.name, c.value);
+    if (!cookies || !cookies.length) {
+      for (const part of String(header("set-cookie") || "").split(/,(?=\s*[^=;,\s]+=)/)) {
+        const pair = part.match(/^\s*([^=;\s]+)=([^;]*)/);
+        if (pair) jar.set(pair[1], pair[2]);
+      }
+    }
+    if ([301, 302, 303, 307, 308].includes(statusCode)) {
+      const location = header("location") || "";
+      if (location.startsWith(POLESTAR_REDIRECT_URI + "?")) {
+        const query = location.split("#")[0].split("?")[1];
+        const code = query.match(/(?:^|&)code=([^&]+)/);
+        const state = query.match(/(?:^|&)state=([^&]*)/);
+        if (!code || !state || state[1] !== loginState) {
+          throw new Error("Invalid Polestar authorization response");
+        }
+        return { code: decodeURIComponent(code[1]) };
+      }
+      url = /^\/(?!\/)/.test(location) ? origin + location : location.replace(/^http:\/\//, "https://");
+      continue;
+    }
+    if (statusCode !== 200) throw new Error("Polestar login HTTP " + statusCode);
+    if (origin === auth) {
+      if (/Invalid username or password/i.test(body)) throw new Error("Polestar rejected the login details");
+      const action = body.match(/"loginAction"\s*:\s*("[^"]+")/);
+      const page = body.match(/"pageId"\s*:\s*"([^"]+)"/);
+      if (submitted || !action || (page && page[1] !== "login")) {
+        throw new Error("Polestar requires another sign-in step. Check your account in Safari.");
+      }
+      const target = JSON.parse(action[1]).replace(/&amp;/g, "&");
+      url = target.startsWith("/") ? auth + target : target;
+      if (!url.startsWith(auth + "/realms/polestar/login-actions/authenticate?")) {
+        throw new Error("Unexpected Polestar sign-in form");
+      }
+      post = true;
+      continue;
+    }
+    const legacy = body.match(/\/as\/([a-zA-Z0-9]+)\/resume/);
+    if (!submitted && legacy) {
+      return { pathToken: legacy[1], cookie: Array.from(jar, ([k,v]) => k + "=" + v).join("; ") };
+    }
+    throw new Error("Unrecognized Polestar ID page");
   }
-  const cookies = req.response.headers["Set-Cookie"];
-  const cookie = cookies.split("; ")[0] + ";";
-  return {
-    pathToken: pathToken,
-    cookie: cookie,
-  };
+  throw new Error("Too many Polestar login redirects");
 }
 
 async function getApiToken(tokenRequestCode) {
@@ -339,7 +394,7 @@ async function getTelematics(accessToken) {
   }
   const searchParams = {
     query:
-      "query CarTelematicsV2($vins:[String!]!) { carTelematicsV2(vins:$vins) { battery { vin batteryChargeLevelPercentage chargingStatus estimatedChargingTimeToFullMinutes estimatedDistanceToEmptyKm timestamp { seconds nanos } } odometer { vin odometerMeters timestamp { seconds nanos } } } }",
+      "query CarTelematicsV2($vins:[String!]!) { carTelematicsV2(vins:$vins) { battery { vin batteryChargeLevelPercentage chargingStatusV2 estimatedChargingTimeToFullMinutes estimatedDistanceToEmptyKm timestamp { seconds nanos } } odometer { vin odometerMeters timestamp { seconds nanos } } } }",
     variables: { vins: [VIN] },
   };
   const req = new Request(POLESTAR_API_URL_V2);
@@ -441,18 +496,11 @@ function getBatteryPercentColor(percent) {
   }
 }
 
-function getBatteryIcon(
-  batteryPercent,
-  isConnected,
-  isCharging,
-  isChargingDone
-) {
+function getBatteryIcon(batteryPercent, isConnected, isCharging) {
   let icon;
   let iconColor;
-  if (isCharging || isChargingDone) {
-    icon = isCharging
-      ? SFSymbol.named("bolt.fill")
-      : SFSymbol.named("bolt.badge.checkmark.fill");
+  if (isCharging) {
+    icon = SFSymbol.named("bolt.fill");
     iconColor = Color.green();
   } else if (isConnected) {
     icon = SFSymbol.named("bolt.badge.xmark");
